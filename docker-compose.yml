@@ -1,0 +1,134 @@
+# =============================================================================
+# IglooUploads Docker Compose Configuration
+# =============================================================================
+# With native SSL via Let's Encrypt/Certbot and DigitalOcean Spaces storage
+#
+# Quick start:
+#   1. Copy .env.example to .env and configure your settings
+#   2. Run: ./init-ssl.sh (first time only, to obtain certificates)
+#   3. Run: docker-compose up -d
+#   4. Access the service at https://your-domain.com
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Main Upload Server
+  # ---------------------------------------------------------------------------
+  igloo-uploads:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: igloo-uploads
+    restart: unless-stopped
+    
+    # Load environment variables from .env file
+    env_file:
+      - .env
+    
+    # Override SSL paths with domain-specific paths
+    environment:
+      - SSL_CERT_FILE=/etc/letsencrypt/live/${DOMAIN}/fullchain.pem
+      - SSL_KEY_FILE=/etc/letsencrypt/live/${DOMAIN}/privkey.pem
+    
+    ports:
+      # HTTP (for ACME challenges and redirect)
+      - "80:80"
+      # HTTPS
+      - "443:443"
+    
+    volumes:
+      # Let's Encrypt certificates (shared with certbot)
+      - certbot-certs:/etc/letsencrypt:ro
+      # Certbot webroot for ACME challenges
+      - certbot-webroot:/var/www/certbot:ro
+    
+    # Resource limits (adjust as needed)
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 256M
+        reservations:
+          cpus: '0.1'
+          memory: 64M
+    
+    # Health check configuration
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:80/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    
+    # Security options
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      certbot:
+        condition: service_completed_successfully
+
+  # ---------------------------------------------------------------------------
+  # Certbot for SSL Certificate Management
+  # ---------------------------------------------------------------------------
+  certbot:
+    image: certbot/certbot:latest
+    container_name: igloo-certbot
+    
+    volumes:
+      # Certificate storage
+      - certbot-certs:/etc/letsencrypt
+      # Webroot for HTTP-01 challenges
+      - certbot-webroot:/var/www/certbot
+    
+    # Initial certificate request (runs once on first start)
+    # After first run, use 'docker-compose run certbot renew'
+    entrypoint: "/bin/sh -c"
+    command: >
+      "if [ ! -d /etc/letsencrypt/live/${DOMAIN} ]; then
+        echo 'Requesting initial certificate for ${DOMAIN}...'
+        certbot certonly --webroot -w /var/www/certbot
+          --email ${CERTBOT_EMAIL}
+          --domain ${DOMAIN}
+          --agree-tos
+          --no-eff-email
+          --non-interactive
+          || echo 'Certbot failed - will retry on next restart'
+      else
+        echo 'Certificate already exists for ${DOMAIN}'
+        certbot renew --quiet
+      fi"
+    
+    env_file:
+      - .env
+
+  # ---------------------------------------------------------------------------
+  # Certificate Renewal (runs periodically)
+  # ---------------------------------------------------------------------------
+  certbot-renew:
+    image: certbot/certbot:latest
+    container_name: igloo-certbot-renew
+    restart: unless-stopped
+    
+    volumes:
+      - certbot-certs:/etc/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    
+    # Check for renewal twice daily (recommended by Let's Encrypt)
+    entrypoint: "/bin/sh -c"
+    command: "trap exit TERM; while :; do certbot renew --quiet; sleep 12h & wait $${!}; done"
+    
+    depends_on:
+      - igloo-uploads
+
+# =============================================================================
+# Named Volumes
+# =============================================================================
+volumes:
+  # Stores Let's Encrypt certificates and account info
+  certbot-certs:
+    name: igloo-certbot-certs
+  
+  # Webroot for ACME HTTP-01 challenges
+  certbot-webroot:
+    name: igloo-certbot-webroot
